@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.env
+mlruns/
+models/
+reports/figures/*.png
+reports/*.html
+reports/*.json
+data/processed/
+*.egg-info/
+.terraform/
+terraform/.terraform.lock.hcl

@@ -1,0 +1,87 @@
+name: Deploy Churn API
+
+on:
+  workflow_dispatch:
+    inputs:
+      model_version:
+        description: "MLflow model version approved for production"
+        required: false
+        default: "Production"
+  repository_dispatch:
+    types: [model_promoted]
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ap-south-1
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build Docker image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: ${{ secrets.ECR_REPOSITORY || 'mlops-churn-api' }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG .
+          docker tag $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG $ECR_REGISTRY/$ECR_REPOSITORY:latest
+
+      - name: Push image to ECR
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: ${{ secrets.ECR_REPOSITORY || 'mlops-churn-api' }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+
+      - name: Deploy to SageMaker endpoint
+        env:
+          ENDPOINT_NAME: ${{ secrets.SAGEMAKER_ENDPOINT_NAME || 'churn-predictor-prod' }}
+          IMAGE_URI: ${{ steps.login-ecr.outputs.registry }}/${{ secrets.ECR_REPOSITORY || 'mlops-churn-api' }}:${{ github.sha }}
+          SAGEMAKER_ROLE_ARN: ${{ secrets.SAGEMAKER_ROLE_ARN }}
+        run: |
+          aws sagemaker create-model --model-name churn-api-${{ github.sha }} --primary-container Image=$IMAGE_URI --execution-role-arn $SAGEMAKER_ROLE_ARN || true
+          aws sagemaker create-endpoint-config --endpoint-config-name churn-api-${{ github.sha }} --production-variants VariantName=prod,ModelName=churn-api-${{ github.sha }},InitialInstanceCount=1,InstanceType=ml.m5.large,InitialVariantWeight=1
+          if aws sagemaker describe-endpoint --endpoint-name $ENDPOINT_NAME >/dev/null 2>&1; then
+            aws sagemaker update-endpoint --endpoint-name $ENDPOINT_NAME --endpoint-config-name churn-api-${{ github.sha }}
+          else
+            aws sagemaker create-endpoint --endpoint-name $ENDPOINT_NAME --endpoint-config-name churn-api-${{ github.sha }}
+          fi
+
+      - name: Smoke test SageMaker endpoint
+        env:
+          ENDPOINT_NAME: ${{ secrets.SAGEMAKER_ENDPOINT_NAME || 'churn-predictor-prod' }}
+        run: |
+          aws sagemaker wait endpoint-in-service --endpoint-name $ENDPOINT_NAME
+          aws sagemaker-runtime invoke-endpoint --endpoint-name $ENDPOINT_NAME --content-type application/json --body '{"gender":"Female","SeniorCitizen":0,"Partner":"Yes","Dependents":"No","tenure":12,"PhoneService":"Yes","MultipleLines":"No","InternetService":"DSL","OnlineSecurity":"No","OnlineBackup":"Yes","DeviceProtection":"No","TechSupport":"No","StreamingTV":"No","StreamingMovies":"No","Contract":"Month-to-month","PaperlessBilling":"Yes","PaymentMethod":"Electronic check","MonthlyCharges":65.2,"TotalCharges":782.4}' /tmp/smoke.json
+          cat /tmp/smoke.json
+
+      - name: Rollback on smoke test failure
+        if: failure()
+        run: |
+          echo "Smoke test failed. Rollback requires PREVIOUS_ENDPOINT_CONFIG secret."
+          if [ -n "${{ secrets.PREVIOUS_ENDPOINT_CONFIG }}" ]; then
+            aws sagemaker update-endpoint --endpoint-name ${{ secrets.SAGEMAKER_ENDPOINT_NAME || 'churn-predictor-prod' }} --endpoint-config-name ${{ secrets.PREVIOUS_ENDPOINT_CONFIG }}
+          fi
+
+      - name: Post deployment status to Slack
+        if: always()
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          if [ -n "$SLACK_WEBHOOK_URL" ]; then
+            curl -X POST -H 'Content-type: application/json' --data "{\"text\":\"Churn API deployment completed with status: ${{ job.status }}\"}" "$SLACK_WEBHOOK_URL"
+          fi

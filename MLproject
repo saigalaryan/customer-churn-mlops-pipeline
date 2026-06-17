@@ -1,0 +1,17 @@
+name: mlops-churn-pipeline
+
+python_env: python_env.yaml
+
+entry_points:
+  validate:
+    command: "python src/validate.py"
+  featurize:
+    command: "python src/features.py"
+  train:
+    parameters:
+      n_estimators: {type: int, default: 200}
+      max_depth: {type: int, default: 6}
+      learning_rate: {type: float, default: 0.05}
+    command: "python src/train.py"
+  evaluate:
+    command: "python -c \"from src.train import train; train()\""
